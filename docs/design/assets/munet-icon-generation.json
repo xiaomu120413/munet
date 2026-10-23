@@ -1,0 +1,13 @@
+{
+  "tool": "built-in image_gen",
+  "source": "munet-icon-master.png",
+  "prompt": "Use case: background-extraction. Edit target: supplied MuNet app logo PNG. Clean and restore this EXACT logo, preserving the interlocking dark teal and sage green M/network ribbon geometry, two square terminals, original orientation, proportions and color palette. Remove ALL neon green/cyan edge contamination, jagged pixels, beige remnants and speckled texture; use crisp smooth antialiased edges and clean nearly flat original green fills. Genuine fully transparent background including every interior cutout. No text, shadow, glow, outline, new symbols or redesign. Square 1024x1024 canvas, retain original centered composition and generous transparent margins, symbol bounding box about 70 percent of canvas width and height. Intended as launcher foreground master; identical silhouette is critical.",
+  "outputs": {
+    "store": "dist/store-icon/MuNet-icon-1024.png",
+    "inApp": "AppScope/resources/base/media/app_icon.png",
+    "launcher": "AppScope/resources/base/media/munet_foreground.png",
+    "launch": "entry/src/main/resources/base/media/startIcon.png"
+  },
+  "background": "#F3EFE6",
+  "size": 1024
+}
