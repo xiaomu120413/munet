@@ -6,7 +6,7 @@
     "store": "dist/store-icon/MuNet-icon-1024.png",
     "inApp": "AppScope/resources/base/media/app_icon.png",
     "launcher": "AppScope/resources/base/media/munet_foreground.png",
-    "launch": "entry/src/main/resources/base/media/startIcon.png"
+    "launch": "entry/src/main/resources/base/media/layered_image.json"
   },
   "background": "#F3EFE6",
   "size": 1024
