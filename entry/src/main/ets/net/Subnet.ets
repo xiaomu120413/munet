@@ -2,19 +2,27 @@
  * Pure IPv4 subnet helpers (data source layer; no UI dependencies).
  */
 
-/** Network address of `address/prefixLength`, e.g. 192.168.1.23/24 -> 192.168.1.0/24. */
-export function deriveCidr(address: string, prefixLength: number): string {
+/** Parses canonical dotted-decimal IPv4, matching native inet_pton validation. */
+function ipv4Value(address: string): number | undefined {
   const parts: string[] = address.split('.');
-  if (parts.length !== 4 || prefixLength < 0 || prefixLength > 32) {
-    return '';
+  if (parts.length !== 4) {
+    return undefined;
   }
   let value: number = 0;
   for (const part of parts) {
-    const octet: number = Number(part);
-    if (Number.isNaN(octet) || octet < 0 || octet > 255) {
-      return '';
+    if (!/^(0|[1-9]\d{0,2})$/.test(part) || Number(part) > 255) {
+      return undefined;
     }
-    value = value * 256 + octet;
+    value = value * 256 + Number(part);
+  }
+  return value;
+}
+
+/** Network address of `address/prefixLength`, e.g. 192.168.1.23/24 -> 192.168.1.0/24. */
+export function deriveCidr(address: string, prefixLength: number): string {
+  const value: number | undefined = ipv4Value(address);
+  if (value === undefined || !Number.isInteger(prefixLength) || prefixLength < 0 || prefixLength > 32) {
+    return '';
   }
   const block: number = Math.pow(2, 32 - prefixLength);
   const network: number = Math.floor(value / block) * block;
@@ -27,14 +35,12 @@ export function deriveCidr(address: string, prefixLength: number): string {
 
 /** Usable host count for a CIDR string; 0 when invalid or above 65536. */
 export function hostCountForCidr(cidr: string): number {
-  const slash: number = cidr.indexOf('/');
-  if (slash <= 0) {
+  const parts: string[] = cidr.split('/');
+  if (parts.length !== 2 || ipv4Value(parts[0]) === undefined ||
+    !/^([1-9]|[12]\d|3[0-2])$/.test(parts[1])) {
     return 0;
   }
-  const prefix: number = Number(cidr.substring(slash + 1));
-  if (Number.isNaN(prefix) || prefix < 1 || prefix > 32) {
-    return 0;
-  }
+  const prefix: number = Number(parts[1]);
   if (prefix === 32) {
     return 1;
   }

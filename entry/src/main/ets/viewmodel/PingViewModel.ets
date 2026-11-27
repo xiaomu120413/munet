@@ -39,6 +39,7 @@ export class PingViewModel {
   private readonly netRepo: LocalNetRepository;
   private readonly historyRepo: HistoryRepository;
   private runId: number = 0;
+  private totalRttMs: number = 0;
 
   constructor(scanRepo: ScanRepository = new ScanRepository(),
     netRepo: LocalNetRepository = new LocalNetRepository(),
@@ -109,7 +110,7 @@ export class PingViewModel {
       seq++;
       let results: PortResult[] = [];
       try {
-        results = await this.scanRepo.scan(host, ports, ports.length, PROBE_TIMEOUT_MS,
+        results = await this.scanRepo.scan(this.resolvedAddress, ports, ports.length, PROBE_TIMEOUT_MS,
           () => {
           });
       } catch (err) {
@@ -235,43 +236,28 @@ export class PingViewModel {
     this.records = records.length > MAX_RECORDS
       ? records.slice(records.length - MAX_RECORDS)
       : records;
-    this.updateStats();
+    this.updateStats(record);
   }
 
   private resetStats(): void {
+    this.totalRttMs = 0;
     this.stats = { sent: 0, received: 0, lossPercent: 0, avgMs: 0, minMs: 0, maxMs: 0 };
   }
 
-  private updateStats(): void {
-    let received: number = 0;
-    let sum: number = 0;
-    let min: number = 0;
-    let max: number = 0;
-    let hasValue: boolean = false;
-
-    for (const record of this.records) {
-      if (!record.ok) {
-        continue;
-      }
-      received++;
-      sum += record.rttMs;
-      if (!hasValue || record.rttMs < min) {
-        min = record.rttMs;
-        hasValue = true;
-      }
-      if (record.rttMs > max) {
-        max = record.rttMs;
-      }
+  private updateStats(record: PingRecord): void {
+    const previous: PingStats = this.stats;
+    const sent: number = previous.sent + 1;
+    const received: number = previous.received + (record.ok ? 1 : 0);
+    if (record.ok) {
+      this.totalRttMs += record.rttMs;
     }
-
-    const sent: number = this.records.length;
     this.stats = {
       sent: sent,
       received: received,
       lossPercent: sent === 0 ? 0 : Math.round((sent - received) * 100 / sent),
-      avgMs: received === 0 ? 0 : Math.round(sum / received),
-      minMs: min,
-      maxMs: max
+      avgMs: received === 0 ? 0 : Math.round(this.totalRttMs / received),
+      minMs: record.ok ? (previous.received === 0 ? record.rttMs : Math.min(previous.minMs, record.rttMs)) : previous.minMs,
+      maxMs: record.ok ? (previous.received === 0 ? record.rttMs : Math.max(previous.maxMs, record.rttMs)) : previous.maxMs
     };
   }
 

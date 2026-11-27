@@ -21,13 +21,13 @@ export class DiscoveryRepository {
     this.session = session;
   }
 
-  stopMdns(): Map<string, string> {
+  async stopMdns(): Promise<Map<string, string>> {
     const session: MdnsSession | undefined = this.session;
     this.session = undefined;
     if (session === undefined) {
       return new Map<string, string>();
     }
-    session.stop();
+    await session.stop();
     return session.hostnames();
   }
 

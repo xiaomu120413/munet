@@ -143,6 +143,10 @@ export class HistoryViewModel {
       return (record.target === '本机' ? '占用 ' : '开放 ') + this.numberField(data, 'open') + ' 个 · ' +
         (this.numberField(data, 'elapsedMs') / 1000).toFixed(1) + ' s' + this.statusSuffix(record);
     }
+    if (record.status === ScanStatus.CANCELLED && typeof data['scanned'] === 'number') {
+      return '在线 ' + this.numberField(data, 'online') + ' 台 · 已完成 ' +
+        this.numberField(data, 'scanned') + '/' + this.numberField(data, 'total') + ' 台' + this.statusSuffix(record);
+    }
     return '在线 ' + this.numberField(data, 'online') + ' 台 · 共 ' +
       this.numberField(data, 'total') + ' 台' + this.statusSuffix(record);
   }

@@ -12,6 +12,14 @@ const MAX_RECORDS: number = 500;
 
 let store: relationalStore.RdbStore | undefined = undefined;
 let initPromise: Promise<void> | undefined = undefined;
+let mutationTail: Promise<void> = Promise.resolve();
+
+// Serialize complete mutations, so clear cannot overtake a pending scan batch.
+function mutate(operation: () => Promise<void>): Promise<void> {
+  const pending: Promise<void> = mutationTail.then(operation);
+  mutationTail = pending.catch(() => {});
+  return pending;
+}
 
 function kindFrom(value: string): ScanKind {
   if (value === ScanKind.PORT_SCAN) {
@@ -69,7 +77,7 @@ export async function initialize(context: common.Context): Promise<void> {
   initPromise = doInitialize(context).catch((err: Error) => {
     // Allow a later call to retry after a transient failure.
     initPromise = undefined;
-    throw err;
+    throw err as Error;
   });
   return initPromise;
 }
@@ -78,7 +86,11 @@ export function isReady(): boolean {
   return store !== undefined;
 }
 
-export async function addScanRecord(record: ScanRecord): Promise<void> {
+export function addScanRecord(record: ScanRecord): Promise<void> {
+  return mutate(() => addScanRecordNow(record));
+}
+
+async function addScanRecordNow(record: ScanRecord): Promise<void> {
   const rdb: relationalStore.RdbStore | undefined = store;
   if (rdb === undefined) {
     throw new Error('history store not initialized');
@@ -97,6 +109,7 @@ export async function addScanRecord(record: ScanRecord): Promise<void> {
 }
 
 export async function queryScanRecords(): Promise<ScanRecord[]> {
+  await mutationTail;
   const rdb: relationalStore.RdbStore | undefined = store;
   if (rdb === undefined) {
     return [];
@@ -120,7 +133,11 @@ export async function queryScanRecords(): Promise<ScanRecord[]> {
 }
 
 /** Upserts online hosts discovered by a sweep, keeping first_seen stable. */
-export async function upsertDiscoveredHosts(hosts: HostResult[],
+export function upsertDiscoveredHosts(hosts: HostResult[], names: Map<string, string>): Promise<void> {
+  return mutate(() => upsertDiscoveredHostsNow(hosts, names));
+}
+
+async function upsertDiscoveredHostsNow(hosts: HostResult[],
   names: Map<string, string>): Promise<void> {
   const rdb: relationalStore.RdbStore | undefined = store;
   if (rdb === undefined) {
@@ -145,9 +162,12 @@ export async function upsertDiscoveredHosts(hosts: HostResult[],
     if (found) {
       const values: relationalStore.ValuesBucket = {
         last_seen: now,
-        hostname: hostname,
         open_ports: openPorts
       };
+      // A missing mDNS response must not erase a previously discovered name.
+      if (hostname.trim().length > 0) {
+        values['hostname'] = hostname;
+      }
       const updatePredicates: relationalStore.RdbPredicates =
         new relationalStore.RdbPredicates('discovered_host');
       updatePredicates.equalTo('ip', host.ip);
@@ -166,6 +186,7 @@ export async function upsertDiscoveredHosts(hosts: HostResult[],
 }
 
 export async function queryDiscoveredHosts(): Promise<DiscoveredHost[]> {
+  await mutationTail;
   const rdb: relationalStore.RdbStore | undefined = store;
   if (rdb === undefined) {
     return [];
@@ -197,11 +218,22 @@ export async function queryDiscoveredHosts(): Promise<DiscoveredHost[]> {
   return hosts;
 }
 
-export async function clearAll(): Promise<void> {
+export function clearAll(): Promise<void> {
+  return mutate(() => clearAllNow());
+}
+
+async function clearAllNow(): Promise<void> {
   const rdb: relationalStore.RdbStore | undefined = store;
   if (rdb === undefined) {
     throw new Error('history store not initialized');
   }
-  await rdb.executeSql('DELETE FROM scan_record');
-  await rdb.executeSql('DELETE FROM discovered_host');
+  const transaction: relationalStore.Transaction = await rdb.createTransaction();
+  try {
+    await transaction.execute('DELETE FROM scan_record');
+    await transaction.execute('DELETE FROM discovered_host');
+    await transaction.commit();
+  } catch (err) {
+    await transaction.rollback();
+    throw err as Error;
+  }
 }

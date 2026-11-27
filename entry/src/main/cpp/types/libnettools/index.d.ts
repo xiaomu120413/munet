@@ -24,6 +24,7 @@ export interface HostResult {
   ip: string;
   online: boolean;
   openPorts: number[];
+  completed?: boolean;
 }
 
 export interface ListeningPort {

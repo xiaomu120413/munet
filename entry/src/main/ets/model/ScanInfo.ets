@@ -13,6 +13,7 @@ export interface HostResult {
   ip: string;
   online: boolean;
   openPorts: number[];
+  completed?: boolean; // False only for an online host interrupted mid-probe.
 }
 
 export interface ListeningPort {

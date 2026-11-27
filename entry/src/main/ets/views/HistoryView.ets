@@ -274,7 +274,7 @@ export struct HistoryView {
           }
         }.width('100%').padding({ left: this.inset(), right: this.inset(), bottom: 24 })
       }.layoutWeight(1).width('100%').align(Alignment.Top)
-        .onScroll(() => {
+        .onDidScroll(() => {
           if (this.restoring) { return; }
           if (this.vm.showHosts) { this.vm.hostOffset = this.scroller.currentOffset().yOffset; }
           else { this.vm.recordOffset = this.scroller.currentOffset().yOffset; }

@@ -1,5 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
+import { util } from '@kit.ArkTS';
 import { Logger } from './Logger';
 import { ExportFormat, ScanRecord } from '../model/HistoryInfo';
 import { buildExportFileName, recordsToCsv, recordsToJson } from './HistoryExportFormat';
@@ -26,14 +27,23 @@ export async function exportHistory(context: common.Context, records: ScanRecord
     return false;
   }
 
-  const file: fs.File = fs.openSync(uris[0],
+  const bytes: Uint8Array = new util.TextEncoder().encodeInto(content);
+  const file: fs.File = await fs.open(uris[0],
     fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
   try {
-    fs.writeSync(file.fd, content);
+    let written: number = 0;
+    while (written < bytes.byteLength) {
+      const remaining: ArrayBuffer = bytes.slice(written).buffer as ArrayBuffer;
+      const count: number = await fs.write(file.fd, remaining);
+      if (count <= 0 || count > remaining.byteLength) {
+        throw new Error('history export write made no progress');
+      }
+      written += count;
+    }
     Logger.info('history exported %{public}d bytes as %{public}s',
-      content.length, format);
+      written, format);
   } finally {
-    fs.closeSync(file);
+    await fs.close(file);
   }
   return true;
 }

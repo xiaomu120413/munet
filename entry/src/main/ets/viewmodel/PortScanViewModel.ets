@@ -9,6 +9,8 @@ const MAX_CONCURRENCY: number = 512;
 const MIN_TIMEOUT_MS: number = 200;
 const MAX_TIMEOUT_MS: number = 10000;
 
+interface ScanFailure { code?: string; }
+
 /**
  * ViewModel for the port-scan view: port-set selection, scan parameters,
  * live progress and results.
@@ -36,6 +38,7 @@ export class PortScanViewModel {
   private readonly repo: ScanRepository;
   private readonly historyRepo: HistoryRepository;
   private startTime: number = 0;
+  private runId: number = 0;
 
   constructor(repo: ScanRepository = new ScanRepository(),
     historyRepo: HistoryRepository = new HistoryRepository()) {
@@ -131,11 +134,12 @@ export class PortScanViewModel {
     this.openResults = [];
     this.closedCount = 0;
     this.startTime = Date.now();
+    const runId: number = ++this.runId;
 
     let succeeded: boolean = false;
+    const merged: Map<number, PortResult> = new Map<number, PortResult>();
+    let processed: number = 0;
     try {
-      const merged: Map<number, PortResult> = new Map<number, PortResult>();
-      let processed: number = 0;
       for (const address of targets) {
         if (this.cancelled) {
           break;
@@ -143,10 +147,17 @@ export class PortScanViewModel {
         const base: number = processed;
         const results: PortResult[] = await this.repo.scan(address, ports, this.concurrency,
           this.timeoutMs, (done: number, total: number) => {
-            this.done = Math.min(base + done, this.total);
+            if (runId !== this.runId || !this.isRunning || this.cancelled) { return; }
+            this.done = Math.max(this.done, Math.min(base + done, this.total));
             this.elapsedMs = Date.now() - this.startTime;
           });
-        processed += ports.length;
+        if (results.some((result: PortResult) => result.error === 'dns')) {
+          this.error = '无法解析域名，请检查目标或网络';
+          throw new Error('DNS lookup failed');
+        }
+        processed += results.length;
+        this.done = processed;
+        this.closedCount += results.filter((result: PortResult) => !result.open).length;
         for (const result of results) {
           if (!result.open) {
             continue;
@@ -162,28 +173,29 @@ export class PortScanViewModel {
         this.done = this.total;
         this.elapsedMs = Date.now() - this.startTime;
       }
-      const open: PortResult[] = [];
-      merged.forEach((value: PortResult) => {
-        open.push(value);
-      });
-      open.sort((a: PortResult, b: PortResult): number => a.port - b.port);
-      this.openResults = open;
-      const probed: number = this.cancelled ? this.done : this.total;
-      this.closedCount = Math.max(0, probed - open.length);
     } catch (err) {
       this.failed = !this.cancelled;
-      if (!this.cancelled) { this.error = '扫描失败，请稍后重试'; }
+      if (!this.cancelled && this.error.length === 0) {
+        this.error = (err as ScanFailure).code === 'ERR_DNS_LOOKUP'
+          ? '无法解析域名，请检查目标或网络' : '扫描失败，请稍后重试';
+      }
     }
-    this.isRunning = false;
+    const open: PortResult[] = [];
+    merged.forEach((value: PortResult) => { open.push(value); });
+    open.sort((a: PortResult, b: PortResult): number => a.port - b.port);
+    this.openResults = open;
+    this.done = processed;
+    this.elapsedMs = Date.now() - this.startTime;
 
-    if (succeeded) {
-      const status: ScanStatus = this.cancelled ? ScanStatus.CANCELLED : ScanStatus.DONE;
+    if (succeeded || this.failed) {
+      const status: ScanStatus = this.cancelled ? ScanStatus.CANCELLED : this.failed ? ScanStatus.ERROR : ScanStatus.DONE;
       const summary: string = JSON.stringify({
         open: this.openResults.length,
         total: this.total,
+        scanned: this.done,
         elapsedMs: this.elapsedMs
       });
-      this.historyRepo.addScanRecord({
+      await this.historyRepo.addScanRecord({
         id: 0,
         ts: Date.now(),
         kind: ScanKind.PORT_SCAN,
@@ -195,6 +207,7 @@ export class PortScanViewModel {
           err.message);
       });
     }
+    this.isRunning = false;
   }
 
   stop(): void {

@@ -33,6 +33,7 @@ export class LanDiscoveryViewModel {
   private context: common.Context | undefined = undefined;
   private startTime: number = 0;
   private names: Map<string, string> = new Map<string, string>();
+  private runId: number = 0;
 
   constructor(discoveryRepo: DiscoveryRepository = new DiscoveryRepository(),
     netRepo: LocalNetRepository = new LocalNetRepository(),
@@ -98,41 +99,38 @@ export class LanDiscoveryViewModel {
     this.mdnsCount = 0;
     this.names = new Map<string, string>();
     this.startTime = Date.now();
+    const runId: number = ++this.runId;
 
     const context: common.Context | undefined = this.context;
-    if (context !== undefined) {
-      this.discoveryRepo.startMdns(context);
-    }
-
     let succeeded: boolean = false;
     try {
+      if (context !== undefined) { this.discoveryRepo.startMdns(context); }
       const results: HostResult[] = await this.discoveryRepo.sweep(cidr,
         this.discoveryRepo.sweepPorts(), SWEEP_CONCURRENCY, SWEEP_TIMEOUT_MS,
         (done: number, totalHosts: number) => {
-          this.done = done;
-          this.total = totalHosts;
+          if (runId !== this.runId || !this.isRunning || this.cancelled) { return; }
+          this.done = Math.max(this.done, Math.min(done, this.total));
           this.elapsedMs = Date.now() - this.startTime;
         });
       succeeded = true;
       if (context !== undefined) {
-        this.names = this.discoveryRepo.stopMdns();
+        this.names = await this.discoveryRepo.stopMdns();
       }
       this.mdnsCount = this.names.size;
       const online: HostResult[] = results.filter((host: HostResult) => host.online);
       this.onlineHosts = online;
-      this.offlineCount = results.length - online.length;
-      this.total = results.length;
-      if (!this.cancelled) {
-        this.done = this.total;
-        this.elapsedMs = Date.now() - this.startTime;
-      }
+      const completed: HostResult[] = results.filter((host: HostResult) => host.completed !== false);
+      this.offlineCount = completed.filter((host: HostResult) => !host.online).length;
+      this.done = completed.length;
+      this.elapsedMs = Date.now() - this.startTime;
       const status: ScanStatus = this.cancelled ? ScanStatus.CANCELLED : ScanStatus.DONE;
       const summary: string = JSON.stringify({
         online: online.length,
-        total: results.length,
+        total: this.total,
+        scanned: this.done,
         mdns: this.names.size
       });
-      this.historyRepo.addScanRecord({
+      await this.historyRepo.addScanRecord({
         id: 0,
         ts: Date.now(),
         kind: ScanKind.LAN_DISCOVERY,
@@ -143,14 +141,16 @@ export class LanDiscoveryViewModel {
         Logger.error('discovery history write failed: %{public}s',
           err.message);
       });
-      this.historyRepo.upsertHosts(online, this.names).catch((err: Error) => {
+      // A partially probed host must not replace a complete archived port list.
+      const archiveHosts: HostResult[] = online.filter((host: HostResult) => host.completed !== false);
+      await this.historyRepo.upsertHosts(archiveHosts, this.names).catch((err: Error) => {
         Logger.error('host archive upsert failed: %{public}s',
           err.message);
       });
     } catch (err) {
       this.failed = !this.cancelled;
       if (context !== undefined) {
-        this.discoveryRepo.stopMdns();
+        await this.discoveryRepo.stopMdns();
       }
       if (!this.cancelled) { this.error = '扫描失败，请稍后重试'; }
     }
@@ -182,6 +182,7 @@ export class LanDiscoveryViewModel {
   /** One-line result summary for the view. */
   summaryLabel(): string {
     return '在线 ' + this.onlineHosts.length + ' 台 · 未响应 ' +
-      this.offlineCount + ' 台 · mDNS 名称 ' + this.mdnsCount + ' 个';
+      this.offlineCount + ' 台 · mDNS 名称 ' + this.mdnsCount + ' 个' +
+      (this.cancelled ? ' · 未完成 ' + Math.max(0, this.total - this.done) + ' 台' : '');
   }
 }

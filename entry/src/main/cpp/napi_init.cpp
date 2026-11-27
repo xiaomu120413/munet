@@ -38,7 +38,10 @@ enum ProbeError {
     kRefused = 2,
     kDns = 3,
     kOther = 4,
+    kCancelled = 5,
 };
+
+std::atomic<uint64_t> g_scanGeneration{1};
 
 struct ProbeOutcome {
     bool ok = false;
@@ -50,8 +53,16 @@ struct ProbeOutcome {
 // Single TCP probe
 // ---------------------------------------------------------------------------
 
-ProbeOutcome ProbeAddress(const sockaddr_storage &base, int family, int port, int timeoutMs) {
+ProbeOutcome ProbeAddress(const sockaddr_storage &base, int family, int port, int timeoutMs,
+                          uint64_t generation = 0) {
     ProbeOutcome outcome;
+    auto cancelled = [generation]() {
+        return generation != 0 && generation != g_scanGeneration.load();
+    };
+    if (cancelled()) {
+        outcome.error = kCancelled;
+        return outcome;
+    }
     if (port <= 0 || port > 65535) {
         outcome.error = kOther;
         return outcome;
@@ -77,8 +88,10 @@ ProbeOutcome ProbeAddress(const sockaddr_storage &base, int family, int port, in
     }
 
     int flags = fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) {
-        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        close(fd);
+        outcome.error = kOther;
+        return outcome;
     }
 
     auto started = std::chrono::steady_clock::now();
@@ -91,10 +104,19 @@ ProbeOutcome ProbeAddress(const sockaddr_storage &base, int family, int port, in
         pollfd pfd{};
         pfd.fd = fd;
         pfd.events = POLLOUT;
-        int ready = poll(&pfd, 1, timeoutMs);
-        if (ready == 0) {
-            timedOut = true;
-        } else if (ready > 0) {
+        const auto deadline = started + std::chrono::milliseconds(timeoutMs);
+        while (!cancelled()) {
+            auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now()).count();
+            if (remaining <= 0) {
+                timedOut = true;
+                break;
+            }
+            int ready = poll(&pfd, 1, static_cast<int>(std::min<int64_t>(remaining, 50)));
+            if (ready == 0 || (ready < 0 && errno == EINTR)) {
+                continue;
+            }
+            if (ready < 0) { break; }
             int socketError = 0;
             socklen_t len = sizeof(socketError);
             if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &socketError, &len) == 0) {
@@ -104,6 +126,7 @@ ProbeOutcome ProbeAddress(const sockaddr_storage &base, int family, int port, in
                     refused = true;
                 }
             }
+            break;
         }
     } else if (!connected && errno == ECONNREFUSED) {
         refused = true;
@@ -114,6 +137,11 @@ ProbeOutcome ProbeAddress(const sockaddr_storage &base, int family, int port, in
             std::chrono::steady_clock::now() - started)
             .count());
     close(fd);
+
+    if (!connected && cancelled()) {
+        outcome.error = kCancelled;
+        return outcome;
+    }
 
     if (connected) {
         outcome.ok = true;
@@ -167,6 +195,8 @@ const char *ErrorName(int error) {
             return "refused";
         case kDns:
             return "dns";
+        case kCancelled:
+            return "cancelled";
         default:
             return "other";
     }
@@ -251,8 +281,6 @@ std::vector<IfaceEntry> ListInterfaces() {
 // Batch scanner (async NAPI work + native thread pool)
 // ---------------------------------------------------------------------------
 
-std::atomic<uint64_t> g_scanGeneration{1};
-
 struct ProgressPayload {
     int64_t done;
     int64_t total;
@@ -268,6 +296,7 @@ struct ScanJob {
     int concurrency = 64;
     int timeoutMs = 1500;
     uint64_t generation = 0;
+    bool dnsFailed = false;
 
     std::atomic<size_t> next{0};
     std::atomic<size_t> done{0};
@@ -294,13 +323,16 @@ void ReportProgress(napi_threadsafe_function tsfn, size_t done, size_t total) {
         return;
     }
     auto *payload = new ProgressPayload{static_cast<int64_t>(done), static_cast<int64_t>(total)};
-    napi_call_threadsafe_function(tsfn, payload, napi_tsfn_nonblocking);
+    if (napi_call_threadsafe_function(tsfn, payload, napi_tsfn_nonblocking) != napi_ok) {
+        delete payload;
+    }
 }
 
 void ExecuteScan(napi_env /*env*/, void *data) {
     auto *job = static_cast<ScanJob *>(data);
     size_t total = job->ports.size();
     job->results.assign(total, ProbeOutcome{});
+    for (auto &result : job->results) { result.error = kCancelled; }
     if (total == 0) {
         return;
     }
@@ -311,11 +343,7 @@ void ExecuteScan(napi_env /*env*/, void *data) {
 
     addrinfo *resolved = nullptr;
     if (getaddrinfo(job->host.c_str(), nullptr, &hints, &resolved) != 0 || resolved == nullptr) {
-        for (size_t i = 0; i < total; ++i) {
-            job->results[i].error = kDns;
-        }
-        job->done = total;
-        ReportProgress(job->progress, total, total);
+        job->dnsFailed = true;
         return;
     }
 
@@ -333,7 +361,8 @@ void ExecuteScan(napi_env /*env*/, void *data) {
             if (index >= total) {
                 return;
             }
-            job->results[index] = ProbeAddress(base, family, job->ports[index], job->timeoutMs);
+            job->results[index] = ProbeAddress(base, family, job->ports[index], job->timeoutMs, job->generation);
+            if (job->results[index].error == kCancelled) { return; }
             size_t done = job->done.fetch_add(1) + 1;
             if (done % 8 == 0 || done == total) {
                 ReportProgress(job->progress, done, total);
@@ -356,8 +385,10 @@ void CompleteScan(napi_env env, napi_status /*status*/, void *data) {
     auto *job = static_cast<ScanJob *>(data);
 
     napi_value result = nullptr;
-    napi_create_array_with_length(env, job->ports.size(), &result);
+    napi_create_array(env, &result);
+    uint32_t output = 0;
     for (size_t i = 0; i < job->ports.size(); ++i) {
+        if (job->results[i].error == kCancelled) { continue; }
         napi_value item = nullptr;
         napi_create_object(env, &item);
 
@@ -377,10 +408,18 @@ void CompleteScan(napi_env env, napi_status /*status*/, void *data) {
         napi_create_string_utf8(env, ErrorName(job->results[i].error), NAPI_AUTO_LENGTH, &error);
         napi_set_named_property(env, item, "error", error);
 
-        napi_set_element(env, result, i, item);
+        napi_set_element(env, result, output++, item);
     }
 
-    napi_resolve_deferred(env, job->deferred, result);
+    if (job->dnsFailed && job->generation == g_scanGeneration.load()) {
+        napi_value code = nullptr, message = nullptr, error = nullptr;
+        napi_create_string_utf8(env, "ERR_DNS_LOOKUP", NAPI_AUTO_LENGTH, &code);
+        napi_create_string_utf8(env, "Unable to resolve scan target", NAPI_AUTO_LENGTH, &message);
+        napi_create_error(env, code, message, &error);
+        napi_reject_deferred(env, job->deferred, error);
+    } else {
+        napi_resolve_deferred(env, job->deferred, result);
+    }
     if (job->progress != nullptr) {
         napi_release_threadsafe_function(job->progress, napi_tsfn_release);
     }
@@ -625,6 +664,7 @@ struct HostOutcome {
     std::string ip;
     bool online = false;
     std::vector<int> openPorts;
+    bool completed = false;
 };
 
 struct SweepJob {
@@ -661,6 +701,10 @@ bool ParseCidr(const std::string &cidr, uint32_t &firstHost, uint32_t &hostCount
     }
     std::string ipPart = cidr.substr(0, slash);
     std::string prefixPart = cidr.substr(slash + 1);
+    if (prefixPart.empty() || (prefixPart.size() > 1 && prefixPart[0] == '0') ||
+        !std::all_of(prefixPart.begin(), prefixPart.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+        return false;
+    }
 
     in_addr addr{};
     if (inet_pton(AF_INET, ipPart.c_str(), &addr) != 1) {
@@ -718,13 +762,20 @@ void ExecuteSweep(napi_env /*env*/, void *data) {
 
             HostOutcome &outcome = job->results[index];
             outcome.ip = IpToString(hostIp);
+            size_t probed = 0;
             for (int port : job->ports) {
-                ProbeOutcome probe = ProbeAddress(base, AF_INET, port, job->timeoutMs);
+                if (job->generation != g_scanGeneration.load()) { break; }
+                ProbeOutcome probe = ProbeAddress(base, AF_INET, port, job->timeoutMs, job->generation);
+                if (probe.error == kCancelled) { break; }
+                ++probed;
                 if (probe.ok) {
                     outcome.online = true;
                     outcome.openPorts.push_back(port);
                 }
             }
+
+            outcome.completed = probed == job->ports.size();
+            if (!outcome.completed) { return; }
 
             size_t done = job->done.fetch_add(1) + 1;
             if (done % 4 == 0 || done == total) {
@@ -748,8 +799,10 @@ void CompleteSweep(napi_env env, napi_status /*status*/, void *data) {
     auto *job = static_cast<SweepJob *>(data);
 
     napi_value result = nullptr;
-    napi_create_array_with_length(env, job->results.size(), &result);
+    napi_create_array(env, &result);
+    uint32_t output = 0;
     for (size_t i = 0; i < job->results.size(); ++i) {
+        if (!job->results[i].completed && !job->results[i].online) { continue; }
         napi_value item = nullptr;
         napi_create_object(env, &item);
 
@@ -761,6 +814,10 @@ void CompleteSweep(napi_env env, napi_status /*status*/, void *data) {
         napi_get_boolean(env, job->results[i].online, &online);
         napi_set_named_property(env, item, "online", online);
 
+        napi_value completed = nullptr;
+        napi_get_boolean(env, job->results[i].completed, &completed);
+        napi_set_named_property(env, item, "completed", completed);
+
         napi_value ports = nullptr;
         napi_create_array_with_length(env, job->results[i].openPorts.size(), &ports);
         for (size_t p = 0; p < job->results[i].openPorts.size(); ++p) {
@@ -770,7 +827,7 @@ void CompleteSweep(napi_env env, napi_status /*status*/, void *data) {
         }
         napi_set_named_property(env, item, "openPorts", ports);
 
-        napi_set_element(env, result, static_cast<uint32_t>(i), item);
+        napi_set_element(env, result, output++, item);
     }
 
     napi_resolve_deferred(env, job->deferred, result);
@@ -836,10 +893,11 @@ napi_value SweepCidrNapi(napi_env env, napi_callback_info info) {
     napi_create_promise(env, &job->deferred, &promise);
 
     if (!ParseCidr(cidr, job->firstHost, job->hostCount)) {
-        // Resolve immediately with an empty result; the UI validates input.
-        napi_value empty = nullptr;
-        napi_create_array(env, &empty);
-        napi_resolve_deferred(env, job->deferred, empty);
+        napi_value code = nullptr, message = nullptr, error = nullptr;
+        napi_create_string_utf8(env, "ERR_INVALID_CIDR", NAPI_AUTO_LENGTH, &code);
+        napi_create_string_utf8(env, "Invalid IPv4 CIDR or scan range too large", NAPI_AUTO_LENGTH, &message);
+        napi_create_error(env, code, message, &error);
+        napi_reject_deferred(env, job->deferred, error);
         if (job->progress != nullptr) {
             napi_release_threadsafe_function(job->progress, napi_tsfn_release);
         }
